@@ -371,6 +371,20 @@ class TV2DKIE(InfoExtractor):
                 continue
             if show.lower() in f'{texts.get(key, "")} {windows.get(key, "")}'.lower():
                 links.append(key)
+        if links or not show:
+            return links
+
+        # Last resort: any page on the same site whose card heading names the show
+        # (some sites keep episodes under unrelated paths)
+        series_path = base.path.rstrip('/')
+        for key, title in texts.items():
+            u = urllib.parse.urlparse(key)
+            path = u.path.rstrip('/')
+            if (u.netloc.removeprefix('www.') != base.netloc.removeprefix('www.')
+                    or not path or path == series_path or key in links):
+                continue
+            if show.lower() in title.lower():
+                links.append(key)
         return links
 
     def _link_texts(self, series_url, page):
