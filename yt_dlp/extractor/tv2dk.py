@@ -360,11 +360,34 @@ class TV2DKIE(InfoExtractor):
                 links.append(clean)
         return links
 
+    @staticmethod
+    def _slug_key(slug):
+        """Loose slug comparison: bankroeveren == bankroveren == bankrøveren."""
+        slug = unicodedata.normalize('NFKC', urllib.parse.unquote(slug or '')).casefold()
+        for a, b in (('ø', 'o'), ('æ', 'ae'), ('å', 'aa'), ('oe', 'o'), ('ae', 'a'), ('aa', 'a')):
+            slug = slug.replace(a, b)
+        return re.sub(r'[^a-z0-9]+', '', slug)
+
     def _all_episode_links(self, series_url, page, show):
         """Links under the series path, plus known outside episode URLs whose card names the show."""
         links = self._episode_links(series_url, page)
         base = urllib.parse.urlparse(series_url)
         texts, windows = self._link_texts(series_url, page)
+
+        # Pages whose path has the show's slug as a folder, e.g. /serier/granit-kidz ->
+        # /granit-kidz/2026/db9plw5c, or /bankroeveren -> /bankroveren/bankroveren-13
+        series_path = base.path.rstrip('/')
+        slug = self._slug_key(series_path.rsplit('/', 1)[-1])
+        for key in list(texts) + [k for k in windows if k not in texts]:
+            u = urllib.parse.urlparse(key)
+            path = u.path.rstrip('/')
+            if (u.netloc.removeprefix('www.') != base.netloc.removeprefix('www.')
+                    or not path or path == series_path or key in links):
+                continue
+            folders = [f for f in path.split('/')[:-1] if f]
+            if slug and any(self._slug_key(f) == slug for f in folders):
+                links.append(key)
+
         for key in list(windows) + [k for k in texts if k not in windows]:
             u = urllib.parse.urlparse(key)
             if u.netloc.removeprefix('www.') != base.netloc.removeprefix('www.') or key in links:
@@ -405,12 +428,13 @@ class TV2DKIE(InfoExtractor):
                 # an earlier link to the same page (e.g. a "Se seneste episode" button)
                 inside_keys.add(key)
                 headings[key] = inside_title
-                windows.pop(key, None)
-            if key not in windows:
-                nxt = re.search(
-                    r'''<a\b[^>]*href\s*=\s*["'](?![^"']*''' + re.escape(u.path.rstrip('/')) + ')', page[m.end():])
-                end = m.end() + (nxt.start() if nxt and nxt.start() < 1500 else 1500)
-                windows[key] = self._text(page[m.start():end])
+            # Text around every link to this page (button + card), for "(3:8)" markers and the show name
+            nxt = re.search(
+                r'''<a\b[^>]*href\s*=\s*["'](?![^"']*''' + re.escape(u.path.rstrip('/')) + ')', page[m.end():])
+            end = m.end() + (nxt.start() if nxt and nxt.start() < 1500 else 1500)
+            window = self._text(page[m.start():end])
+            if window and window not in windows.get(key, ''):
+                windows[key] = f'{windows.get(key, "")} {window}'.strip()
             if key not in headings:
                 if h := re.search(r'(?s)<h[2-4]\b[^>]*>(.*?)</h[2-4]>', page[m.start():m.end() + 1500]):
                     if (title := self._text(h.group(1))) and len(title) <= 80:
@@ -542,7 +566,8 @@ class TV2DKIE(InfoExtractor):
 
         number = None
         for texts, pattern in ((raw_heads, self._PART_RE), (raw_heads, self._EPISODE_WORD_RE),
-                               (raw_heads, self._BARE_PART_RE), (descs, self._PART_RE)):
+                               (raw_heads, self._BARE_PART_RE), (descs, self._PART_RE),
+                               (descs, r'\bAfsnit\s*(\d{1,3})\b')):
             for text in texts:
                 if text and (m := re.search(pattern, text, re.I)):
                     number = int(m.group(1))
