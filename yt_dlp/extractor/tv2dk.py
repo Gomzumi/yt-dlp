@@ -261,7 +261,7 @@ class TV2DKIE(InfoExtractor):
                     self.report_warning(f'No video found for {link}, skipping')
                     continue
 
-                number, name = self._episode_info(link, ep_page, card_text.get(link))
+                number, name = self._episode_info(link, ep_page, card_text.get(link), cards.get(link))
                 name = self._episode_name(name, show) or self._episode_name(self._card_name(cards.get(link)), show)
                 rows.append({
                     'link': link, 'target': target, 'media_id': media_ids[0] if media_ids else None,
@@ -391,13 +391,21 @@ class TV2DKIE(InfoExtractor):
 
     def _link_texts(self, series_url, page):
         """(card title per URL, card text per URL). Titles prefer the first <h2>-<h4> near the link."""
-        headings, texts, windows = {}, {}, {}
+        headings, texts, windows, inside_keys = {}, {}, {}, set()
         for m in re.finditer(r'''(?s)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>''', page):
             u = urllib.parse.urlparse(urllib.parse.urljoin(series_url, html.unescape(m.group(1))))
             key = f'{u.scheme}://{u.netloc}{u.path.rstrip("/")}'
             text = self._text(m.group(2))
             if len(text) > len(texts.get(key, '')):
                 texts[key] = text
+            inside = re.search(r'(?s)<h[2-4]\b[^>]*>(.*?)</h[2-4]>', m.group(2))
+            inside_title = self._text(inside.group(1)) if inside else ''
+            if inside_title and len(inside_title) <= 80 and key not in inside_keys:
+                # A heading inside the link is the card's own title: it beats a heading found after
+                # an earlier link to the same page (e.g. a "Se seneste episode" button)
+                inside_keys.add(key)
+                headings[key] = inside_title
+                windows.pop(key, None)
             if key not in windows:
                 nxt = re.search(
                     r'''<a\b[^>]*href\s*=\s*["'](?![^"']*''' + re.escape(u.path.rstrip('/')) + ')', page[m.end():])
@@ -522,7 +530,7 @@ class TV2DKIE(InfoExtractor):
         text = re.sub(r'\s+\d{1,3}\s*:\s*\d{1,3}\s*$', '', text)
         return re.sub(r'\s{2,}', ' ', text).strip(' -|·')
 
-    def _episode_info(self, link, page, card_text=None):
+    def _episode_info(self, link, page, card_text=None, card_title=None):
         """(episode number or None, raw episode name)."""
         title = self._page_title(page)
         if m := re.match(r'^\s*(\d+)\s*:\s*\d+\s*\|\s*(.+)$', title):  # "1:9 | Name"
@@ -541,6 +549,8 @@ class TV2DKIE(InfoExtractor):
                     break
             if number is not None:
                 break
+        if number is None and card_title and (m := re.match(r'\s*(\d{1,3})\.\s+\S', card_title)):
+            number = int(m.group(1))  # card heading "1. Bankrøveren (1)"
         if number is None:
             slug = link.rstrip('/').rsplit('/', 1)[-1].lower()
             if m := re.search(r'(?:^|-)(?:e|ep|afsnit-?)(\d{1,3})(?:-|$)', slug):
@@ -556,7 +566,7 @@ class TV2DKIE(InfoExtractor):
 
     def _episode_name(self, name, show):
         """Drop labels, part markers and a leading show name; None when nothing real is left."""
-        name = self._clean_label(self._strip_part(name or ''))
+        name = re.sub(r'^\s*\d{1,3}\.\s+', '', self._clean_label(self._strip_part(name or '')))
         name = unicodedata.normalize('NFKC', name)
         if show and self._norm(name).startswith(self._norm(show)):
             name = name[len(unicodedata.normalize('NFKC', show)):].strip(' ·•|-–:')
