@@ -1,6 +1,7 @@
 import html
 import json
 import re
+import unicodedata
 import urllib.parse
 
 from yt_dlp.extractor.common import InfoExtractor
@@ -291,7 +292,8 @@ class TV2DKIE(InfoExtractor):
         return self.playlist_result(entries, display_id, show)
 
     def _livewire_more(self, page_url, page, display_id, max_rounds=30):
-        snap = self._search_regex(r'wire:snapshot="([^"]*statamic-endless[^"]*)"', page, 'snapshot', default=None)
+        snap = self._search_regex(
+            r'wire:snapshot="([^"]*(?:statamic-endless|paginators|has_more_pages)[^"]*)"', page, 'snapshot', default=None)
         csrf = self._search_regex(
             r'livewireScriptConfig\s*=\s*\{[^}]*"csrf"\s*:\s*"([^"]+)"', page, 'csrf', default=None)
         if not snap or not csrf:
@@ -369,7 +371,7 @@ class TV2DKIE(InfoExtractor):
                 continue
             if not any(re.search(rx, u.path) for rx in self._OUTSIDE_EPISODE_RES):
                 continue
-            if show.lower() in f'{texts.get(key, "")} {windows.get(key, "")}'.lower():
+            if self._norm(show) in self._norm(f'{texts.get(key, "")} {windows.get(key, "")}'):
                 links.append(key)
         if links or not show:
             return links
@@ -383,7 +385,7 @@ class TV2DKIE(InfoExtractor):
             if (u.netloc.removeprefix('www.') != base.netloc.removeprefix('www.')
                     or not path or path == series_path or key in links):
                 continue
-            if show.lower() in title.lower():
+            if self._norm(show) in self._norm(title):
                 links.append(key)
         return links
 
@@ -548,13 +550,18 @@ class TV2DKIE(InfoExtractor):
                      if not self._is_site_name(h.split('|')[0])), None)
         return number, name or None
 
+    @staticmethod
+    def _norm(text):
+        return unicodedata.normalize('NFKC', text or '').casefold()
+
     def _episode_name(self, name, show):
         """Drop labels, part markers and a leading show name; None when nothing real is left."""
         name = self._clean_label(self._strip_part(name or ''))
-        if show and name.lower().startswith(show.lower()):
-            name = name[len(show):].strip(' ·•|-–:')
+        name = unicodedata.normalize('NFKC', name)
+        if show and self._norm(name).startswith(self._norm(show)):
+            name = name[len(unicodedata.normalize('NFKC', show)):].strip(' ·•|-–:')
         name = self._clean_label(self._strip_part(name))
-        if not name or re.fullmatch(r'[\d\s:./-]*', name) or (show and name.lower() == show.lower()) \
+        if not name or re.fullmatch(r'[\d\s:./()-]*', name) or (show and self._norm(name) == self._norm(show)) \
                 or self._is_site_name(name):
             return None
         return name
