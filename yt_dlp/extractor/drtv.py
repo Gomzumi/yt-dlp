@@ -1,6 +1,6 @@
 import json
 import re
-import uuid
+import time
 
 from .common import InfoExtractor
 from ..utils import (
@@ -11,10 +11,11 @@ from ..utils import (
     try_call,
     update_url_query,
     url_or_none,
+    urlencode_postdata,
 )
 from ..utils.traversal import require, traverse_obj
 
-SERIES_API = 'https://production-cdn.dr-massive.com/api/page?device=web_browser&item_detail_expand=all&lang=da&max_list_prefetch=3&path=%s'
+SERIES_API = 'https://api.drtv-platform.dr.dk/api/page?device=web_browser&item_detail_expand=all&lang=da&max_list_prefetch=3&path=%s'
 
 
 class DRTVIE(InfoExtractor):
@@ -136,30 +137,81 @@ class DRTVIE(InfoExtractor):
         'CombinedLanguageSubtitles': 'da_combined',
     }
 
+    _NETRC_MACHINE = 'drtv'
+    _API_BASE = 'https://api.drtv-platform.dr.dk/api'
+    _OIDC_BASE = 'https://login.dr.dk/oidc'
+    _CLIENT_ID = '65c09e7c9e45093875c29879'
     _TOKEN = None
+
+    def _oidc_token(self, data, note):
+        return self._download_json(
+            f'{self._OIDC_BASE}/token', None, note=note, expected_status=400,
+            headers={'Accept': 'application/json'},
+            data=urlencode_postdata({**data, 'client_id': self._CLIENT_ID}))
+
+    def _device_login(self):
+        device = self._download_json(
+            f'{self._OIDC_BASE}/device/authorize', None, 'Requesting login code',
+            headers={'Accept': 'application/json'}, data=urlencode_postdata({
+                'client_id': self._CLIENT_ID,
+                'scope': 'openid profile tracking roles offline_access',
+            }))
+        self.to_screen(
+            f'To log in, open {device["verification_uri_complete"]} in a browser '
+            f'and confirm the code {device["user_code"]}. Waiting for approval...')
+
+        interval = int_or_none(device.get('interval')) or 5
+        deadline = time.time() + (int_or_none(device.get('expires_in')) or 600)
+        while time.time() < deadline:
+            time.sleep(interval)
+            response = self._oidc_token({
+                'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
+                'device_code': device['device_code'],
+            }, False)
+            if response.get('access_token'):
+                return response
+            error = response.get('error')
+            if error == 'slow_down':
+                interval += 5
+            elif error not in ('authorization_pending', 'invalid_grant'):
+                raise ExtractorError(f'Login failed: {error}', expected=True)
+        raise ExtractorError('The login code expired before it was approved', expected=True)
 
     def _real_initialize(self):
         if self._TOKEN:
             return
 
-        token_response = self._download_json(
-            'https://isl.dr-massive.com/api/authorization/anonymous-sso', None,
-            note='Downloading anonymous token', headers={
-                'content-type': 'application/json',
-            }, query={
-                'device': 'phone_android',
-                'lang': 'da',
-                'supportFallbackToken': 'true',
-            }, data=json.dumps({
-                'deviceId': str(uuid.uuid4()),
-                'scopes': ['Catalog'],
-                'optout': True,
-            }).encode())
+        cached = self.cache.load(self._NETRC_MACHINE, 'tokens', default={})
+        if (parse_iso8601(cached.get('expires')) or 0) > time.time() + 300:
+            self._TOKEN = cached['token']
+            return
 
-        self._TOKEN = traverse_obj(
-            token_response, (lambda _, x: x['type'] == 'UserAccount', 'value', {str}), get_all=False)
-        if not self._TOKEN:
-            raise ExtractorError('Unable to get anonymous token')
+        oidc = {}
+        if cached.get('refresh_token'):
+            oidc = self._oidc_token({
+                'grant_type': 'refresh_token',
+                'refresh_token': cached['refresh_token'],
+            }, 'Refreshing login')
+            if not oidc.get('access_token'):
+                self.report_warning('The saved DR login is no longer valid; you need to log in again')
+        if not oidc.get('access_token'):
+            oidc = self._device_login()
+
+        account = traverse_obj(self._download_json(
+            f'{self._API_BASE}/authorization/exchange', None, 'Downloading account token',
+            headers={'Content-Type': 'application/json'}, data=json.dumps({
+                'accessToken': oidc['access_token'],
+                'identityToken': oidc['id_token'],
+                'scopes': ['Catalog', 'SettingsWrite'],
+                'device': 'hbbtv',
+            }).encode()), (lambda _, v: v['TokenType'] == 'UserAccount' and v['Token'], any, {require('account token')}))
+
+        self._TOKEN = account['Token']
+        self.cache.store(self._NETRC_MACHINE, 'tokens', {
+            'token': self._TOKEN,
+            'expires': account.get('Expires'),
+            'refresh_token': oidc.get('refresh_token') or cached.get('refresh_token'),
+        })
 
     def _real_extract(self, url):
         url_slug = self._match_id(url)
@@ -168,34 +220,29 @@ class DRTVIE(InfoExtractor):
         json_data = self._search_json(
             r'window\.__data\s*=', webpage, 'data', url_slug, fatal=False) or {}
         item = traverse_obj(
-            json_data, ('cache', 'page', ..., (None, ('entries', 0)), 'item', {dict}), get_all=False)
-        if item:
-            item_id = traverse_obj(item, ('path', {self._ID_RE.search}, 1, {require('item ID')}))
-        else:
-            item_id = url_slug.rsplit('_', 1)[-1]
-            item = self._download_json(
-                f'https://production-cdn.dr-massive.com/api/items/{item_id}', item_id,
-                note='Attempting to download backup item data', query={
+            json_data, ('cache', 'page', ..., (None), 'item', {dict}), get_all=False)
+        if not item:
+            item = traverse_obj(self._download_json(
+                f'{self._API_BASE}/page', url_slug, 'Attempting to download backup item data', query={
                     'device': 'web_browser',
-                    'expand': 'all',
-                    'ff': 'idp,ldp,rpt',
-                    'geoLocation': 'dk',
-                    'isDeviceAbroad': 'false',
+                    'item_detail_expand': 'all',
                     'lang': 'da',
-                    'segments': 'drtv,optedout',
-                    'sub': 'Anonymous',
-                })
+                    'max_list_prefetch': '3',
+                    'path': f'/episode/{url_slug}',
+                }), (('item', ('item')), {dict}, any, {require('item data')}))
+        item_id = item['id']
 
         video_id = try_call(lambda: item['customId'].rsplit(':', 1)[-1]) or item_id
         stream_data = self._download_json(
-            f'https://production.dr-massive.com/api/account/items/{item_id}/videos', video_id,
+            f'{self._API_BASE}/account/items/{item_id}/videos', video_id,
             note='Downloading stream data', query={
                 'delivery': 'stream',
                 'device': 'web_browser',
                 'ff': 'idp,ldp,rpt',
+                'geoLocation': 'dk',
                 'lang': 'da',
                 'resolution': 'HD-1080',
-                'sub': 'Anonymous',
+                'sub': 'Registered',
             }, headers={'authorization': f'Bearer {self._TOKEN}'})
 
         formats = []
@@ -226,7 +273,7 @@ class DRTVIE(InfoExtractor):
                     'ext': mimetype2ext(sub_track.get('format')) or 'vtt',
                 })
 
-        if not formats and traverse_obj(item, ('season', 'customFields', 'IsGeoRestricted')):
+        if not formats and traverse_obj(item, ((None, 'season'), 'customFields', 'IsGeoRestricted', {bool}, any)):
             self.raise_geo_restricted(countries=self._GEO_COUNTRIES)
 
         return {
@@ -346,20 +393,20 @@ class DRTVSeasonIE(InfoExtractor):
             'alt_title': episode.get('contextualTitle'),
             'episode': episode.get('episodeName'),
             'description': episode.get('shortDescription'),
-            'series': traverse_obj(data, ('entries', 0, 'item', 'title')),
-            'season_number': traverse_obj(data, ('entries', 0, 'item', 'seasonNumber')),
+            'series': traverse_obj(data, ('item', 'title')),
+            'season_number': traverse_obj(data, ('item', 'seasonNumber')),
             'episode_number': episode.get('episodeNumber'),
-        } for episode in traverse_obj(data, ('entries', 0, 'item', 'episodes', 'items'))]
+        } for episode in traverse_obj(data, ('item', 'episodes', 'items'))]
 
         return {
             '_type': 'playlist',
             'id': season_id,
             'display_id': display_id,
-            'title': traverse_obj(data, ('entries', 0, 'item', 'title')),
-            'alt_title': traverse_obj(data, ('entries', 0, 'item', 'contextualTitle')),
-            'series': traverse_obj(data, ('entries', 0, 'item', 'title')),
+            'title': traverse_obj(data, ('item', 'title')),
+            'alt_title': traverse_obj(data, ('item', 'contextualTitle')),
+            'series': traverse_obj(data, ('item', 'title')),
             'entries': entries,
-            'season_number': traverse_obj(data, ('entries', 0, 'item', 'seasonNumber')),
+            'season_number': traverse_obj(data, ('item', 'seasonNumber')),
         }
 
 
@@ -389,16 +436,16 @@ class DRTVSeriesIE(InfoExtractor):
             'ie_key': DRTVSeasonIE.ie_key(),
             'title': season.get('title'),
             'alt_title': season.get('contextualTitle'),
-            'series': traverse_obj(data, ('entries', 0, 'item', 'title')),
-            'season_number': traverse_obj(data, ('entries', 0, 'item', 'seasonNumber')),
-        } for season in traverse_obj(data, ('entries', 0, 'item', 'show', 'seasons', 'items'))]
+            'series': traverse_obj(data, ('item', 'title')),
+            'season_number': traverse_obj(data, ('item', 'seasonNumber')),
+        } for season in traverse_obj(data, ('item', 'show', 'seasons', 'items'))]
 
         return {
             '_type': 'playlist',
             'id': series_id,
             'display_id': display_id,
-            'title': traverse_obj(data, ('entries', 0, 'item', 'title')),
-            'alt_title': traverse_obj(data, ('entries', 0, 'item', 'contextualTitle')),
-            'series': traverse_obj(data, ('entries', 0, 'item', 'title')),
+            'title': traverse_obj(data, ('item', 'title')),
+            'alt_title': traverse_obj(data, ('item', 'contextualTitle')),
+            'series': traverse_obj(data, ('item', 'title')),
             'entries': entries,
         }
